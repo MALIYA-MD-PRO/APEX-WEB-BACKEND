@@ -1,6 +1,32 @@
-const axios = require("axios");
-
+const BLOG_ID = "4249735247950918917";
 const BASE_URL = "https://www.mflixlk.com";
+
+async function smartGetJson(url) {
+  try {
+    const { gotScraping } = await import("got-scraping");
+    const res = await gotScraping({
+      url,
+      headerGeneratorOptions: {
+        browsers: [{ name: "chrome", minVersion: 120 }],
+        devices: ["desktop"],
+        operatingSystems: ["windows"]
+      },
+      responseType: "json",
+      timeout: { request: 15000 }
+    });
+    return res.body;
+  } catch {
+    const axios = require("axios");
+    const res = await axios.get(url, {
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+        "Accept": "application/json"
+      },
+      timeout: 15000
+    });
+    return res.data;
+  }
+}
 
 module.exports = {
   name: "MFlix · Search",
@@ -17,21 +43,21 @@ module.exports = {
         });
       }
 
-      const searchUrl = `${BASE_URL}/feeds/posts/default?alt=json&q=${encodeURIComponent(q)}&max-results=25`;
-      const response = await axios.get(searchUrl, {
-        headers: {
-          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
-          "Accept": "application/json"
-        },
-        timeout: 15000
-      });
+      // Blogger native feed URL (Bypasses custom domain Cloudflare 403 blocks)
+      const feedUrl = `https://www.blogger.com/feeds/${BLOG_ID}/posts/default?alt=json&q=${encodeURIComponent(q)}&max-results=25`;
+      let data;
+      try {
+        data = await smartGetJson(feedUrl);
+      } catch {
+        data = await smartGetJson(`${BASE_URL}/feeds/posts/default?alt=json&q=${encodeURIComponent(q)}&max-results=25`);
+      }
 
-      const entries = response.data?.feed?.entry || [];
+      const entries = data?.feed?.entry || [];
       const results = [];
 
       for (const post of entries) {
         const rawTitle = post.title?.$t || "Unknown Title";
-        const content = post.content?.$t || post.summary?.$t || "";
+        const content = post.content?.$t \vert{}\vert{} post.summary?.$t || "";
         const altLink = post.link?.find(l => l.rel === "alternate")?.href;
         const tmdbMatch = content.match(/(movie|tv):(\d+)/i);
 
