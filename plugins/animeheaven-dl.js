@@ -50,8 +50,8 @@ module.exports = {
             episode: epNum ? parseInt(epNum, 10) : episodes.length + 1,
             token: key,
             uploaded: timeAgo || null,
-            downloadUrl: `https://f1.animeheaven.me/video.mp4?${key}&d`,
-            streamUrl: `https://f1.animeheaven.me/video.mp4?${key}`
+            downloadUrl: `https://cz.animeheaven.me/video.mp4?${key}&d`,
+            streamUrl: `https://cz.animeheaven.me/video.mp4?${key}`
           });
         }
       });
@@ -64,8 +64,8 @@ module.exports = {
           episodes.push({
             episode: 1,
             token: key,
-            downloadUrl: `https://f1.animeheaven.me/video.mp4?${key}&d`,
-            streamUrl: `https://f1.animeheaven.me/video.mp4?${key}`
+            downloadUrl: `https://cz.animeheaven.me/video.mp4?${key}&d`,
+            streamUrl: `https://cz.animeheaven.me/video.mp4?${key}`
           });
         }
       }
