@@ -1,5 +1,6 @@
 const axios = require("axios");
 
+const BLOG_ID = "4249735247950918917";
 const BASE_URL = "https://www.mflixlk.com";
 const TMDB_API_KEY = "d47254c07ef330e4b87b48d8d3cbd771";
 
@@ -9,6 +10,33 @@ function safeParseJsValue(jsCodeStr) {
   } catch {
     return null;
   }
+}
+
+async function fetchMflixPostHtml(targetUrl) {
+  // 1. Try got-scraping (bypasses Cloudflare TLS fingerprint)
+  try {
+    const { gotScraping } = await import("got-scraping");
+    const res = await gotScraping({
+      url: targetUrl,
+      headerGeneratorOptions: {
+        browsers: [{ name: "chrome", minVersion: 120 }],
+        devices: ["desktop"],
+        operatingSystems: ["windows"]
+      },
+      headers: { Referer: `${BASE_URL}/` },
+      timeout: { request: 15000 }
+    });
+    if (res.statusCode === 200 && res.body) return res.body;
+  } catch {}
+
+  // 2. Fallback: Blogger Native Feed by path/slug (No Cloudflare block)
+  const pathname = new URL(targetUrl).pathname;
+  const feedUrl = `https://www.blogger.com/feeds/${BLOG_ID}/posts/default?alt=json&path=${encodeURIComponent(pathname)}`;
+  const feedRes = await axios.get(feedUrl, { timeout: 15000 });
+  const entry = feedRes.data?.feed?.entry?.[0];
+  if (entry?.content?.$t) return entry.content.$t;
+
+  throw new Error("Unable to retrieve post content (403/Not Found)");
 }
 
 module.exports = {
@@ -30,15 +58,7 @@ module.exports = {
         targetUrl = decodeURIComponent(targetUrl);
       } catch {}
 
-      const pageRes = await axios.get(targetUrl, {
-        headers: {
-          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
-          "Referer": `${BASE_URL}/`
-        },
-        timeout: 15000
-      });
-
-      const html = pageRes.data;
+      const html = await fetchMflixPostHtml(targetUrl);
       const tmdbMatch = html.match(/(movie|tv):(\d+)/i);
       if (!tmdbMatch) {
         return res.status(404).json({
@@ -50,7 +70,6 @@ module.exports = {
       const type = tmdbMatch[1].toLowerCase();
       const tmdbId = tmdbMatch[2];
 
-      // Check available episodes & subtitles count from post HTML
       let availableVideoCount = 0;
       const mflixDataMatch = html.match(/var\s+mflixData\s*=\s*(\[[\s\S]*?\]);/);
       if (mflixDataMatch) {
@@ -60,7 +79,6 @@ module.exports = {
         }
       }
 
-      // Fetch full TMDB metadata
       const tmdbRes = await axios.get(
         `https://api.themoviedb.org/3/${type}/${tmdbId}?api_key=${TMDB_API_KEY}&append_to_response=credits,videos,release_dates,content_ratings`,
         { timeout: 15000 }
