@@ -1,5 +1,6 @@
 const axios = require("axios");
 
+const BLOG_ID = "4249735247950918917";
 const BASE_URL = "https://www.mflixlk.com";
 
 function safeParseJsValue(jsCodeStr) {
@@ -30,7 +31,6 @@ function buildGdriveDirectLink(driveId) {
   return `https://drive.usercontent.google.com/download?id=${driveId}&export=download&authuser=0&confirm=t`;
 }
 
-// VTT Content -> Standard SRT + Yellow Watermark (1s - 10s, Non-destructive)
 function vttToSrt(vttText) {
   const cleanText = String(vttText || "").replace(/\r\n/g, "\n").replace(/^\uFEFF/, "");
   const blocks = cleanText.split(/\n{2,}/);
@@ -68,6 +68,31 @@ function vttToSrt(vttText) {
   return srtBlocks.join("\n\n") + "\n";
 }
 
+async function fetchMflixPostHtml(targetUrl) {
+  try {
+    const { gotScraping } = await import("got-scraping");
+    const res = await gotScraping({
+      url: targetUrl,
+      headerGeneratorOptions: {
+        browsers: [{ name: "chrome", minVersion: 120 }],
+        devices: ["desktop"],
+        operatingSystems: ["windows"]
+      },
+      headers: { Referer: `${BASE_URL}/` },
+      timeout: { request: 15000 }
+    });
+    if (res.statusCode === 200 && res.body) return res.body;
+  } catch {}
+
+  const pathname = new URL(targetUrl).pathname;
+  const feedUrl = `https://www.blogger.com/feeds/${BLOG_ID}/posts/default?alt=json&path=${encodeURIComponent(pathname)}`;
+  const feedRes = await axios.get(feedUrl, { timeout: 15000 });
+  const entry = feedRes.data?.feed?.entry?.[0];
+  if (entry?.content?.$t) return entry.content.$t;
+
+  throw new Error("Unable to retrieve post content (403/Not Found)");
+}
+
 module.exports = {
   name: "MFlix · Direct DL & SRT Subtitles",
   category: "movie",
@@ -75,7 +100,7 @@ module.exports = {
   path: "/api/v1/movies/mflix/dl",
   handler: async (req, res) => {
     try {
-      // ─── MODE 1: Direct .SRT Subtitle Download (?sub=<VTT_URL>&name=...) ───
+      // MODE 1: Direct .SRT Subtitle Download (?sub=<VTT_URL>&name=...)
       if (req.query.sub) {
         let vttUrl = String(req.query.sub).trim();
         try {
@@ -97,7 +122,7 @@ module.exports = {
         return res.send(srtContent);
       }
 
-      // ─── MODE 2: Scrape All Episodes Direct GDrive Links + SRT Download Links ───
+      // MODE 2: Scrape All Episodes Direct GDrive Links + SRT Download Links
       let targetUrl = (req.query.url || "").trim();
       if (!targetUrl) {
         return res.status(400).json({
@@ -113,17 +138,8 @@ module.exports = {
       const apiKey = req.query.api || req.headers["x-api-key"] || (req.headers.authorization || "").replace("Bearer ", "").trim();
       const hostBase = `${req.protocol}://${req.get("host")}`;
 
-      const pageRes = await axios.get(targetUrl, {
-        headers: {
-          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
-          "Referer": `${BASE_URL}/`
-        },
-        timeout: 15000
-      });
+      const html = await fetchMflixPostHtml(targetUrl);
 
-      const html = pageRes.data;
-
-      // Video Download Data
       let videoDownloads = [];
       const mflixDataMatch = html.match(/var\s+mflixData\s*=\s*(\[[\s\S]*?\]);/);
       if (mflixDataMatch) {
@@ -131,7 +147,6 @@ module.exports = {
         if (Array.isArray(parsed)) videoDownloads = parsed;
       }
 
-      // Subtitle Data
       let subtitleDownloads = [];
       const subWidgetMatch = html.match(/renderMFlixWidget\(\s*(\{[\s\S]*?\})\s*\);/);
       if (subWidgetMatch) {
@@ -143,7 +158,6 @@ module.exports = {
 
       const episodesMap = new Map();
 
-      // 1. Group GDrive Direct Links
       for (const item of videoDownloads) {
         const gdriveDirectUrl = buildGdriveDirectLink(item.gdrive);
         if (!gdriveDirectUrl) continue;
@@ -169,7 +183,6 @@ module.exports = {
         });
       }
 
-      // 2. Group Sinhala Subtitles pointing to this same /dl?sub=... route
       for (const sub of subtitleDownloads) {
         if (!sub.url) continue;
         const { season, episode } = parseSeasonEpisode(sub.name, sub.s);
@@ -199,7 +212,6 @@ module.exports = {
         });
       }
 
-      // 3. Sort Episodes in Order (Season -> Episode)
       const episodes = Array.from(episodesMap.values()).sort((a, b) => {
         if (a.season !== b.season) return a.season - b.season;
         return a.episode - b.episode;
