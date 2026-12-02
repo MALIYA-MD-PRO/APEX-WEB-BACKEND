@@ -1,6 +1,5 @@
-const yts = require("yt-search");
+const axios = require("axios");
 
-// සරල in-memory cache එකක් (මිනිත්තු 10ක් cache වෙලා තියෙනවා)
 const searchCache = new Map();
 const CACHE_TTL = 10 * 60 * 1000;
 
@@ -16,32 +15,68 @@ module.exports = {
         return res.status(400).json({ success: false, error: "Parameter 'q' is required" });
       }
 
-      // Cache එකේ තියෙනවා නම් කෙලින්ම යවනවා
       const cacheKey = query.toLowerCase();
       const cached = searchCache.get(cacheKey);
       if (cached && Date.now() - cached.time < CACHE_TTL) {
         return res.json({ success: true, cached: true, query, total: cached.results.length, results: cached.results });
       }
 
-      const search = await yts({
-        query,
-        hl: "en",
-        gl: "US",
-        headers: {
-          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+      // YouTube Innertube Search API (No HTML scraping, zero header overflow)
+      const { data } = await axios.post(
+        "https://www.youtube.com/youtubei/v1/search?prettyPrint=false",
+        {
+          context: {
+            client: {
+              clientName: "WEB",
+              clientVersion: "2.20260101.00.00",
+              hl: "en",
+              gl: "US"
+            }
+          },
+          query
+        },
+        {
+          timeout: 10000,
+          maxContentLength: Infinity,
+          maxBodyLength: Infinity,
+          headers: {
+            "Content-Type": "application/json",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+          }
         }
-      });
+      );
 
-      // පළවෙනි results 20 ගන්නවා
-      const results = (search.videos || []).slice(0, 20).map(v => ({
-        title: v.title,
-        videoId: v.videoId,
-        url: v.url || `https://www.youtube.com/watch?v=${v.videoId}`,
-        duration: v.timestamp,
-        channel: v.author?.name || "Unknown",
-        views: v.views || 0,
-        thumbnail: v.thumbnail
-      }));
+      const contents =
+        data?.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer?.contents || [];
+
+      const results = [];
+
+      for (const section of contents) {
+        const items = section?.itemSectionRenderer?.contents || [];
+        for (const item of items) {
+          const video = item?.videoRenderer;
+          if (!video || !video.videoId) continue;
+
+          // Views count එක number එකක් විදියට parse කරගන්නවා
+          const viewText = video.viewCountText?.simpleText || "0";
+          const views = parseInt(viewText.replace(/[^0-9]/g, ""), 10) || 0;
+
+          results.push({
+            title: video.title?.runs?.[0]?.text || "No Title",
+            videoId: video.videoId,
+            url: `https://www.youtube.com/watch?v=${video.videoId}`,
+            duration: video.lengthText?.simpleText || "LIVE",
+            channel: video.ownerText?.runs?.[0]?.text || "Unknown",
+            views,
+            thumbnail:
+              video.thumbnail?.thumbnails?.pop()?.url ||
+              `https://i.ytimg.com/vi/${video.videoId}/hqdefault.jpg`
+          });
+
+          if (results.length >= 20) break;
+        }
+        if (results.length >= 20) break;
+      }
 
       if (results.length > 0) {
         searchCache.set(cacheKey, { time: Date.now(), results });
