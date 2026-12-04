@@ -1,44 +1,31 @@
 const axios = require("axios");
+const crypto = require("crypto");
 const yts = require("yt-search");
 
-const CNV_HEADERS = {
-  "Accept": "*/*",
-  "Origin": "https://iframe.y2meta-uk.com",
-  "Referer": "https://iframe.y2meta-uk.com/",
-  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-};
+const SAVETUBE_KEY = Buffer.from("C5D58EF67A7584E4A29F6C35BBC4EB12", "hex");
 
-function extractVideoId(url) {
-  const regex = /(?:youtube\.com\/(?:watch\?.*v=|embed\/|v\/|shorts\/)|youtu\.be\/)([\w-]{11})/;
-  const match = url.match(regex);
-  return match ? match[1] : null;
+function decryptSaveTube(encryptedData) {
+  const rawBuffer = Buffer.from(encryptedData.replace(/\s/g, ""), "base64");
+  const iv = rawBuffer.subarray(0, 16);
+  const data = rawBuffer.subarray(16);
+  const decipher = crypto.createDecipheriv("aes-128-cbc", SAVETUBE_KEY, iv);
+  return JSON.parse(Buffer.concat([decipher.update(data), decipher.final()]).toString("utf-8"));
 }
 
-async function fetchCnvVideoLink(videoId, key, qualityValue) {
+async function fetchSaveTubeQualityUrl(cdnHost, videoId, downloadKey, quality) {
   try {
-    const formData = new URLSearchParams();
-    formData.append("link", `https://youtu.be/${videoId}`);
-    formData.append("format", "mp4");
-    formData.append("audioBitrate", "128");
-    formData.append("videoQuality", String(qualityValue));
-    formData.append("filenameStyle", "pretty");
-    formData.append("vCodec", "h264");
-
-    const res = await axios.post("https://cnv.cx/v2/converter", formData.toString(), {
-      headers: {
-        ...CNV_HEADERS,
-        "Content-Type": "application/x-www-form-urlencoded",
-        "key": key
+    const dlRes = await axios.post(
+      `https://${cdnHost}/download`,
+      {
+        id: videoId,
+        key: downloadKey,
+        downloadType: "video",
+        quality: String(quality)
       },
-      timeout: 15000
-    });
-
-    if (res.data?.url) {
-      return {
-        quality: `${qualityValue}p`,
-        filename: res.data.filename,
-        url: res.data.url
-      };
+      { headers: { "Content-Type": "application/json" }, timeout: 15000 }
+    );
+    if (dlRes.data?.status && dlRes.data?.data?.downloadUrl) {
+      return dlRes.data.data.downloadUrl;
     }
   } catch (e) {
     return null;
@@ -54,65 +41,51 @@ module.exports = {
   handler: async (req, res) => {
     try {
       const query = req.query.q;
-      if (!query) {
-        return res.status(400).json({ success: false, error: "Parameter 'q' is required" });
-      }
+      if (!query) return res.status(400).json({ success: false, error: "Parameter 'q' is required" });
 
-      let videoId = extractVideoId(query);
-      let videoMeta = null;
-
-      if (!videoId) {
+      let targetUrl = query;
+      if (!/(youtube\.com|youtu\.be)/i.test(query)) {
         const s = await yts(query);
-        if (!s?.videos?.length) {
-          return res.status(404).json({ success: false, error: "No video found" });
-        }
-        videoMeta = s.videos[0];
-        videoId = videoMeta.videoId;
-      } else {
-        try {
-          videoMeta = await yts({ videoId });
-        } catch (e) {}
+        if (!s?.videos?.length) return res.status(404).json({ success: false, error: "No video found" });
+        targetUrl = s.videos[0].url;
       }
 
-      const keyRes = await axios.get(`https://cnv.cx/v2/sanity/key?id=${videoId}`, {
-        headers: {
-          ...CNV_HEADERS,
-          "Content-Type": "application/json"
-        },
-        timeout: 15000
-      });
+      const headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/155.0.0.0 Safari/537.36",
+        Origin: "https://ytshortdown.com",
+        Referer: "https://ytshortdown.com/"
+      };
 
-      const apiKey = keyRes.data?.key;
-      if (!apiKey) {
-        throw new Error("Could not acquire converter key");
-      }
+      const cdnRes = await axios.get("https://media.savetube.vip/api/random-cdn", { headers, timeout: 15000 });
+      const cdnHost = cdnRes.data?.cdn;
+      if (!cdnHost) throw new Error("Could not acquire SaveTube CDN host");
 
-      // MP4 Qualities පමණක් resolve කිරීම
-      const mp4Qualities = ["144", "240", "360", "480", "720", "1080"];
-      const mp4Results = await Promise.all(
-        mp4Qualities.map(q => fetchCnvVideoLink(videoId, apiKey, q))
+      const infoRes = await axios.post(`https://${cdnHost}/v2/info`, { url: targetUrl }, { headers, timeout: 20000 });
+      const decrypted = decryptSaveTube(infoRes.data.data);
+      const videoId = decrypted.id;
+      const downloadKey = decrypted.key;
+
+      // 480p, 720p, 1080p එකවර resolve කිරීම
+      const qualities = ["480", "720", "1080"];
+      const resolvedQualities = await Promise.all(
+        qualities.map(async (q) => ({
+          quality: `${q}p`,
+          url: await fetchSaveTubeQualityUrl(cdnHost, videoId, downloadKey, q)
+        }))
       );
 
       res.json({
         success: true,
-        creator: "Malindu Nadith",
-        title: videoMeta?.title || "YouTube Video",
-        videoId: videoId,
-        duration: videoMeta?.timestamp || videoMeta?.duration?.timestamp || null,
-        thumbnail: videoMeta?.thumbnail || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
-        requiredHeaders: {
-          "Referer": "https://iframe.y2meta-uk.com/",
-          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        },
-        downloads: mp4Results.filter(item => item !== null),
+        title: decrypted.title,
+        videoId: decrypted.id,
+        duration: decrypted.durationLabel,
+        thumbnail: decrypted.thumbnail,
+        downloads: resolvedQualities.filter(item => item.url !== null),
         expiresIn: 3600
       });
-
     } catch (err) {
-      res.status(500).json({
-        success: false,
-        error: "YouTube MP4 resolve failed: " + err.message
-      });
+      res.status(500).json({ success: false, error: "YouTube MP4 resolve failed: " + err.message });
     }
   }
 };
