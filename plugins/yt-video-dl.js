@@ -3,6 +3,7 @@ const crypto = require("crypto");
 const yts = require("yt-search");
 
 const SAVETUBE_KEY = Buffer.from("C5D58EF67A7584E4A29F6C35BBC4EB12", "hex");
+const FALLBACK_QUALITIES = ["144", "240", "360", "480", "720", "1080", "1440", "2160"];
 
 function decryptSaveTube(encryptedData) {
   const rawBuffer = Buffer.from(encryptedData.replace(/\s/g, ""), "base64");
@@ -12,7 +13,36 @@ function decryptSaveTube(encryptedData) {
   return JSON.parse(Buffer.concat([decipher.update(data), decipher.final()]).toString("utf-8"));
 }
 
-async function fetchSaveTubeQualityUrl(cdnHost, videoId, downloadKey, quality) {
+// decrypted payload එකේ තියෙන සියලුම video qualities dynamic විදිහට ගැනීම
+function extractVideoQualities(decrypted) {
+  const found = new Set();
+
+  const collectFromList = (list) => {
+    if (!Array.isArray(list)) return;
+    for (const item of list) {
+      if (!item) continue;
+      if (typeof item === "string" || typeof item === "number") {
+        const match = String(item).match(/\d{3,4}/);
+        if (match) found.add(match[0]);
+      } else if (typeof item === "object") {
+        const rawQ = item.quality ?? item.resolution ?? item.height ?? item.label ?? item.name;
+        const match = rawQ ? String(rawQ).match(/\d{3,4}/) : null;
+        if (match) found.add(match[0]);
+      }
+    }
+  };
+
+  collectFromList(decrypted.qualities);
+  collectFromList(decrypted.formats);
+  collectFromList(decrypted.videos);
+  collectFromList(decrypted.data?.qualities);
+  collectFromList(decrypted.data?.formats);
+
+  const list = found.size > 0 ? Array.from(found) : FALLBACK_QUALITIES;
+  return list.sort((a, b) => Number(a) - Number(b));
+}
+
+async function fetchSaveTubeQualityUrl(cdnHost, videoId, downloadKey, quality, headers) {
   try {
     const dlRes = await axios.post(
       `https://${cdnHost}/download`,
@@ -22,7 +52,7 @@ async function fetchSaveTubeQualityUrl(cdnHost, videoId, downloadKey, quality) {
         downloadType: "video",
         quality: String(quality)
       },
-      { headers: { "Content-Type": "application/json" }, timeout: 15000 }
+      { headers, timeout: 15000 }
     );
     if (dlRes.data?.status && dlRes.data?.data?.downloadUrl) {
       return dlRes.data.data.downloadUrl;
@@ -66,12 +96,12 @@ module.exports = {
       const videoId = decrypted.id;
       const downloadKey = decrypted.key;
 
-      // 480p, 720p, 1080p එකවර resolve කිරීම
-      const qualities = ["480", "720", "1080"];
+      // වීඩියෝවට අදාළ සියලුම qualities එකවර resolve කිරීම
+      const qualities = extractVideoQualities(decrypted);
       const resolvedQualities = await Promise.all(
         qualities.map(async (q) => ({
           quality: `${q}p`,
-          url: await fetchSaveTubeQualityUrl(cdnHost, videoId, downloadKey, q)
+          url: await fetchSaveTubeQualityUrl(cdnHost, videoId, downloadKey, q, headers)
         }))
       );
 
@@ -81,7 +111,7 @@ module.exports = {
         videoId: decrypted.id,
         duration: decrypted.durationLabel,
         thumbnail: decrypted.thumbnail,
-        downloads: resolvedQualities.filter(item => item.url !== null),
+        downloads: resolvedQualities.filter((item) => item.url !== null),
         expiresIn: 3600
       });
     } catch (err) {
