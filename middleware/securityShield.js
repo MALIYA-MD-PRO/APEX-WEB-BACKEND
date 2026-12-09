@@ -137,9 +137,11 @@ const ALLOWED_HTTP_METHODS = new Set(["GET", "POST", "OPTIONS", "HEAD"]);
 
 const SCANNER_UA_REGEX = /(sqlmap|nikto|nmap|masscan|zgrab|gobuster|dirbuster|dirb|wfuzz|ffuf|acunetix|nessus|openvas|nuclei|havij|wpscan|joomscan|arachni|netsparker|burpsuite|hydra|medusa|metasploit|commix|xsstrike|dalfox)/i;
 
-const MALICIOUS_URL_REGEX = /(\.\.|%2e%2e|%00|\0|%0d|%0a|\.env\b|wp-admin|wp-login|wp-content|wp-includes|phpinfo|phpmyadmin|\.git\/|\.svn\/|\.hg\/|\.aws\/|\.ssh\/|\.DS_Store|\/etc\/passwd|\/etc\/shadow|\/proc\/self|\/windows\/win\.ini|actuator\/|cgi-bin\/|eval\(|base64_decode|php:\/\/|expect:\/\/|zip:\/\/)/i;
+// Checked ONLY against the URL Path (not ?q= search strings, so "..." in song titles won't trigger false bans)
+const MALICIOUS_PATH_REGEX = /(\.\.|%2e%2e|%00|\0|\.env\b|wp-admin|wp-login|wp-content|wp-includes|phpinfo|phpmyadmin|\.git\/|\.svn\/|\.hg\/|\.aws\/|\.ssh\/|\.DS_Store|\/etc\/passwd|\/etc\/shadow|\/proc\/self|\/windows\/win\.ini|actuator\/|cgi-bin\/|eval\(|base64_decode|php:\/\/|expect:\/\/|zip:\/\/)/i;
 
-const MALICIOUS_VALUE_REGEX = /(<\s*script\b|<\s*iframe\b|<\s*object\b|<\s*embed\b|<\s*svg[^>]*\bonload\b|\bjavascript\s*:|\bvbscript\s*:|\bon(error|load|mouseover|focus|click)\s*=|\$\{\s*jndi\s*:|\{\{.*?\}\}|<%=.*?%>|<!DOCTYPE\b|<!ENTITY\b|SYSTEM\s+["']file:\/\/|[;&|`]\s*(rm|wget|curl|bash|sh|zsh|nc|netcat|python|python3|perl|ruby|php|cat|chmod|chown|whoami|uname|id)\b|\$\(\s*(cat|id|whoami|curl|wget|bash|sh)\b|\b(union\s+all\s+select|union\s+select|drop\s+table|drop\s+database|truncate\s+table|insert\s+into\s+users|delete\s+from\s+users|xp_cmdshell|information_schema|pg_sleep\s*\(|waitfor\s+delay|benchmark\s*\(|sleep\s*\(\s*\d+\s*\))\b|'\s*(or|and)\s+['"]?\d+['"]?\s*=\s*['"]?\d+['"]?)/i;
+// Checked against parameter values (real XSS, Log4Shell, Command Injection & SQLi payloads)
+const MALICIOUS_VALUE_REGEX = /(<\s*script\b|<\s*iframe\b|<\s*object\b|<\s*embed\b|<\s*svg[^>]*\bonload\b|\bjavascript\s*:|\bvbscript\s*:|\bon(error|load|mouseover|focus|click)\s*=|\$\{\s*jndi\s*:|<%=.*?%>|<!DOCTYPE\b|<!ENTITY\b|SYSTEM\s+["']file:\/\/|[;&|`]\s*(rm|wget|curl|bash|sh|zsh|nc|netcat|python|python3|perl|ruby|php|cat|chmod|chown|whoami|uname|id)\b|\$\(\s*(cat|id|whoami|curl|wget|bash|sh)\b|\b(union\s+all\s+select|union\s+select|drop\s+table|drop\s+database|truncate\s+table|insert\s+into\s+users|delete\s+from\s+users|xp_cmdshell|information_schema|pg_sleep\s*\(|waitfor\s+delay|benchmark\s*\(|sleep\s*\(\s*\d+\s*\))\b|'\s*(or|and)\s+['"]?\d+['"]?\s*=\s*['"]?\d+['"]?)/i;
 
 const URL_PARAM_KEYS = new Set(["url", "link", "uri", "target", "src", "redirect", "callback", "webhook", "domain", "host", "site", "endpoint"]);
 
@@ -302,8 +304,10 @@ function ipBanGatekeeper(req, res, next) {
     });
   }
 
-  if (MALICIOUS_URL_REGEX.test(rawUrl)) {
-    banIpForTwoHours(ip, `Malicious URL Probe: ${rawUrl.slice(0, 80)}`);
+  // Extract ONLY the URL path (before '?') so search queries with "..." or newlines don't trigger false bans
+  const urlPathOnly = rawUrl.split("?")[0] || "";
+  if (MALICIOUS_PATH_REGEX.test(urlPathOnly) || rawUrl.includes("\0") || rawUrl.includes("%00")) {
+    banIpForTwoHours(ip, `Malicious URL Probe: ${urlPathOnly.slice(0, 80)}`);
     return res.status(403).json({
       success: false,
       error: "IP Blocked: Malicious request detected. Your IP is banned for 2 hours."
