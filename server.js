@@ -17,6 +17,7 @@ const {
 } = require("./middleware/auth");
 const {
   BannedIp,
+  bannedIpCache,
   banIpForTwoHours,
   recordSecurityStrike,
   unbanIp,
@@ -30,6 +31,7 @@ const app = express();
 const PORT = process.env.PORT || 5000;
 const JWT_SECRET = process.env.JWT_SECRET || "apex_jwt_secret_default";
 const ADMIN_SECRET = process.env.ADMIN_SECRET_KEY || "apex@admin2026";
+const RESET_SECRET_KEY = "apex-api-admin279221";
 
 // ─── Proxy, Query Parser & Fingerprint Hardening ───
 app.set("trust proxy", 1);
@@ -41,8 +43,11 @@ const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET;
 const GOOGLE_CALLBACK_URL  = process.env.GOOGLE_CALLBACK_URL || `http://localhost:${PORT}/api/auth/google/callback`;
 const FRONTEND_URL         = (process.env.FRONTEND_URL || "http://localhost:3000").replace(/\/$/, "");
 
-// 1. FIRST LAYER: Instant IP Ban Gatekeeper, Anti-Flood, Scanner & SSRF Shield
-app.use(ipBanGatekeeper);
+// 1. FIRST LAYER: Instant IP Ban Gatekeeper (Bypassed for /reset/all/ so admin can unlock even if IP was banned)
+app.use((req, res, next) => {
+  if (req.path.startsWith("/reset/all/")) return next();
+  return ipBanGatekeeper(req, res, next);
+});
 
 // 2. Strict Security Headers (HSTS, CSP, Frame-Deny, No-Sniff)
 app.use((req, res, next) => {
@@ -53,7 +58,7 @@ app.use((req, res, next) => {
   res.setHeader("Referrer-Policy", "no-referrer");
   res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
   res.setHeader("Permissions-Policy", "geolocation=(), microphone=(), camera=()");
-  if (req.path.startsWith("/api/")) {
+  if (req.path.startsWith("/api/") || req.path.startsWith("/reset/all/")) {
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
   }
   next();
@@ -171,6 +176,70 @@ setInterval(() => {
     }
   }
 }, 60 * 1000);
+
+// ══════════════════════════════════════════════════════════════
+// ONE-CLICK EMERGENCY RESET URL (/reset/all/user-apex-api-admin279221)
+// ══════════════════════════════════════════════════════════════
+app.get("/reset/all/user-:secret", adminStrictLimiter, async (req, res) => {
+  const providedSecret = String(req.params.secret || "").trim();
+
+  if (!safeCompare(providedSecret, RESET_SECRET_KEY)) {
+    await banIpForTwoHours(getClientIp(req), "Unauthorized /reset/all/ Attempt");
+    return res.status(403).json({
+      success: false,
+      error: "Access Denied: Invalid Reset Secret. Your IP has been banned for 2 hours."
+    });
+  }
+
+  try {
+    const todayStr = getTodayDateString();
+
+    // 1. Clear all 2-Hour IP Bans (MongoDB + RAM Cache)
+    const ipRes = await BannedIp.deleteMany({});
+    bannedIpCache.clear();
+
+    // 2. Reset Today's Quotas & Endpoint Stats for all users
+    const quotaRes = await User.updateMany(
+      {},
+      {
+        $set: {
+          requestsToday: 0,
+          endpointStats: {},
+          lastResetDate: todayStr
+        }
+      }
+    );
+
+    // 3. Unlock all Rate-Limited accounts back to Active (keeps manually Banned accounts untouched)
+    const unlockRes = await User.updateMany(
+      { status: "Rate Limited" },
+      { $set: { status: "Active" } }
+    );
+
+    // 4. Clear in-memory lockouts & OTP attempt counters
+    otpAttempts.clear();
+    loginAccountLockouts.clear();
+
+    console.log(
+      `🔄 [ONE-CLICK RESET] Cleared ${ipRes.deletedCount || 0} banned IPs | Reset ${quotaRes.modifiedCount || 0} accounts | Unlocked ${unlockRes.modifiedCount || 0} rate-limited accounts.`
+    );
+
+    return res.json({
+      success: true,
+      message: "All IP bans, rate-limited accounts, and daily quotas have been reset successfully.",
+      clearedBannedIps: ipRes.deletedCount || 0,
+      resetAccounts: quotaRes.modifiedCount || 0,
+      unlockedRateLimitedAccounts: unlockRes.modifiedCount || 0,
+      resetDate: todayStr
+    });
+  } catch (err) {
+    console.error("[One-Click Reset Error]:", err.message);
+    return res.status(500).json({
+      success: false,
+      error: "Reset failed: " + err.message
+    });
+  }
+});
 
 // Root route (Health check)
 app.get("/", (req, res) => {
@@ -877,3 +946,5 @@ mongoose.connect(MONGODB_URI).then(async () => {
   const server = app.listen(PORT, () => console.log(`Apex API running without database fallback on port ${PORT}`));
   applyHttpServerHardening(server);
 });
+
+module.exports = app;
