@@ -1,62 +1,16 @@
-
 const axios = require("axios");
-const crypto = require("crypto");
 const yts = require("yt-search");
 
-const SAVETUBE_KEY = Buffer.from(
-  "C5D58EF67A7584E4A29F6C35BBC4EB12",
-  "hex"
-);
+const RAILWAY_AUDIO_API =
+  process.env.YT_AUDIO_API_URL ||
+  "https://yt-dl-my-production.up.railway.app/api/audio";
 
 const api = axios.create({
-  timeout: 20000,
-  headers: {
-    "Content-Type": "application/json",
-    "User-Agent":
-      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
-    Origin: "https://ytshortdown.com",
-    Referer: "https://ytshortdown.com/"
-  }
+  timeout: 65000,
 });
 
-function decryptSaveTube(encryptedData) {
-  if (
-    typeof encryptedData !== "string" ||
-    !encryptedData.trim()
-  ) {
-    throw new Error(
-      "SaveTube returned empty encrypted data. Its API may have changed."
-    );
-  }
-
-  const rawBuffer = Buffer.from(
-    encryptedData.replace(/\s/g, ""),
-    "base64"
-  );
-
-  if (rawBuffer.length <= 16) {
-    throw new Error("Invalid encrypted response from SaveTube");
-  }
-
-  const iv = rawBuffer.subarray(0, 16);
-  const data = rawBuffer.subarray(16);
-
-  const decipher = crypto.createDecipheriv(
-    "aes-128-cbc",
-    SAVETUBE_KEY,
-    iv
-  );
-
-  const decrypted = Buffer.concat([
-    decipher.update(data),
-    decipher.final()
-  ]).toString("utf8");
-
-  return JSON.parse(decrypted);
-}
-
 async function getVideoUrl(query) {
-  let targetUrl = query.trim();
+  const targetUrl = query.trim();
 
   if (/^[a-zA-Z0-9_-]{11}$/.test(targetUrl)) {
     return `https://www.youtube.com/watch?v=${targetUrl}`;
@@ -73,13 +27,12 @@ async function getVideoUrl(query) {
   }
 
   const parsedUrl = new URL(targetUrl);
-
   const allowedHosts = [
     "youtube.com",
     "www.youtube.com",
     "m.youtube.com",
     "youtu.be",
-    "www.youtube-nocookie.com"
+    "www.youtube-nocookie.com",
   ];
 
   if (!allowedHosts.includes(parsedUrl.hostname)) {
@@ -87,23 +40,6 @@ async function getVideoUrl(query) {
   }
 
   return targetUrl;
-}
-
-async function getSaveTubeCDN() {
-  const response = await api.get(
-    "https://media.savetube.vip/api/random-cdn"
-  );
-
-  const cdn = response.data?.cdn;
-
-  if (
-    typeof cdn !== "string" ||
-    !/^[a-zA-Z0-9.-]+$/.test(cdn)
-  ) {
-    throw new Error("Could not acquire SaveTube CDN host");
-  }
-
-  return cdn;
 }
 
 module.exports = {
@@ -119,88 +55,33 @@ module.exports = {
       if (!query || typeof query !== "string") {
         return res.status(400).json({
           success: false,
-          error: "Parameter 'q' or 'url' is required"
+          error: "Parameter 'q' or 'url' is required",
         });
       }
 
-      // Get YouTube URL
       const targetUrl = await getVideoUrl(query);
 
-      // Get CDN
-      const cdnHost = await getSaveTubeCDN();
+      const response = await api.get(RAILWAY_AUDIO_API, {
+        params: { url: targetUrl },
+      });
 
-      // Get video information
-      const infoRes = await api.post(
-        `https://${cdnHost}/v2/info`,
-        {
-          url: targetUrl
-        }
-      );
+      const data = response.data || {};
+      const audioItem = data.audio || data.formats?.[0] || null;
+      const downloadUrl = audioItem?.url || data.audioUrl || null;
 
-      // Validate response before decrypting
-      const encryptedData = infoRes.data?.data;
-
-      if (!encryptedData) {
-        console.error(
-          "SaveTube info response:",
-          infoRes.data
-        );
-
-        throw new Error(
-          "SaveTube did not return encrypted data. The API may be unavailable or changed."
-        );
-      }
-
-      // Decrypt video information
-      const decrypted = decryptSaveTube(encryptedData);
-
-      if (!decrypted?.id || !decrypted?.key) {
-        throw new Error(
-          "Invalid decrypted video information"
-        );
-      }
-
-      // Generate audio download
-      const dlRes = await api.post(
-        `https://${cdnHost}/download`,
-        {
-          id: decrypted.id,
-          key: decrypted.key,
-          downloadType: "audio",
-          quality: "128"
-        }
-      );
-
-      const downloadUrl =
-        dlRes.data?.data?.downloadUrl;
-
-      if (
-        dlRes.data?.status &&
-        typeof downloadUrl === "string" &&
-        downloadUrl.startsWith("https://")
-      ) {
+      if (data.success && downloadUrl) {
         return res.json({
           success: true,
-          title: decrypted.title || "Unknown",
-          videoId: decrypted.id,
+          title: data.title || "Unknown",
           youtubeUrl: targetUrl,
-          duration: decrypted.durationLabel || null,
+          duration: data.duration || null,
           audioUrl: downloadUrl,
-          bitrate: "128kbps",
-          mimeType: "audio/mp4",
-          expiresIn: 3600
+          quality: audioItem?.quality || "128kbps",
+          elapsedSeconds: data.elapsedSeconds ?? null,
         });
       }
 
-      console.error(
-        "SaveTube download response:",
-        dlRes.data
-      );
-
-      throw new Error(
-        "Audio download URL generation failed"
-      );
-
+      throw new Error(data.error || "Audio download URL generation failed");
     } catch (err) {
       console.error(
         "YouTube Audio DL Error:",
@@ -209,8 +90,8 @@ module.exports = {
 
       return res.status(500).json({
         success: false,
-        error: err.message || "Internal server error"
+        error: err.message || "Internal server error",
       });
     }
-  }
+  },
 };
