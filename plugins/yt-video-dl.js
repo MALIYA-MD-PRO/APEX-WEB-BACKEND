@@ -1,66 +1,141 @@
 const axios = require("axios");
-const crypto = require("crypto");
 const yts = require("yt-search");
 
-const SAVETUBE_KEY = Buffer.from("C5D58EF67A7584E4A29F6C35BBC4EB12", "hex");
-const FALLBACK_QUALITIES = ["144", "240", "360", "480", "720", "1080", "1440", "2160"];
+const VIDEO_API_ENDPOINTS = [
+  "https://yt-dl-my-production.up.railway.app/api/video",
+  "https://yt-dl-my2-production.up.railway.app/api/video",
+  "https://yt-dl-my3-production.up.railway.app/api/video",
+];
 
-function decryptSaveTube(encryptedData) {
-  const rawBuffer = Buffer.from(encryptedData.replace(/\s/g, ""), "base64");
-  const iv = rawBuffer.subarray(0, 16);
-  const data = rawBuffer.subarray(16);
-  const decipher = crypto.createDecipheriv("aes-128-cbc", SAVETUBE_KEY, iv);
-  return JSON.parse(Buffer.concat([decipher.update(data), decipher.final()]).toString("utf-8"));
-}
+function getVideoEndpoints() {
+  const envMulti = (process.env.YT_VIDEO_API_URLS || "")
+    .split(",")
+    .map((u) => u.trim())
+    .filter(Boolean);
 
-// decrypted payload එකේ තියෙන සියලුම video qualities dynamic විදිහට ගැනීම
-function extractVideoQualities(decrypted) {
-  const found = new Set();
+  if (envMulti.length > 0) return envMulti;
 
-  const collectFromList = (list) => {
-    if (!Array.isArray(list)) return;
-    for (const item of list) {
-      if (!item) continue;
-      if (typeof item === "string" || typeof item === "number") {
-        const match = String(item).match(/\d{3,4}/);
-        if (match) found.add(match[0]);
-      } else if (typeof item === "object") {
-        const rawQ = item.quality ?? item.resolution ?? item.height ?? item.label ?? item.name;
-        const match = rawQ ? String(rawQ).match(/\d{3,4}/) : null;
-        if (match) found.add(match[0]);
-      }
-    }
-  };
-
-  collectFromList(decrypted.qualities);
-  collectFromList(decrypted.formats);
-  collectFromList(decrypted.videos);
-  collectFromList(decrypted.data?.qualities);
-  collectFromList(decrypted.data?.formats);
-
-  const list = found.size > 0 ? Array.from(found) : FALLBACK_QUALITIES;
-  return list.sort((a, b) => Number(a) - Number(b));
-}
-
-async function fetchSaveTubeQualityUrl(cdnHost, videoId, downloadKey, quality, headers) {
-  try {
-    const dlRes = await axios.post(
-      `https://${cdnHost}/download`,
-      {
-        id: videoId,
-        key: downloadKey,
-        downloadType: "video",
-        quality: String(quality)
-      },
-      { headers, timeout: 15000 }
-    );
-    if (dlRes.data?.status && dlRes.data?.data?.downloadUrl) {
-      return dlRes.data.data.downloadUrl;
-    }
-  } catch (e) {
-    return null;
+  if (process.env.YT_VIDEO_API_URL && process.env.YT_VIDEO_API_URL.trim()) {
+    return [process.env.YT_VIDEO_API_URL.trim()];
   }
-  return null;
+
+  return VIDEO_API_ENDPOINTS;
+}
+
+const api = axios.create({
+  timeout: 75000,
+});
+
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+let queueTail = Promise.resolve();
+let rrCounter = 0;
+
+function enqueueRequest(taskFn) {
+  const run = queueTail.then(() => taskFn(), () => taskFn());
+  queueTail = run.catch(() => {});
+  return run;
+}
+
+function extractVideoId(inputUrl) {
+  try {
+    const u = new URL(inputUrl);
+    if (u.hostname.includes("youtu.be")) {
+      return u.pathname.replace(/^\/+/, "").split("/")[0] || null;
+    }
+    const v = u.searchParams.get("v");
+    if (v) return v;
+    const parts = u.pathname.split("/").filter(Boolean);
+    const embedIdx = parts.findIndex((p) => p === "embed" || p === "shorts" || p === "v");
+    if (embedIdx !== -1 && parts[embedIdx + 1]) return parts[embedIdx + 1];
+  } catch {}
+  const match = String(inputUrl).match(/(?:v=|\/)([a-zA-Z0-9_-]{11})(?:[&?/]|$)/);
+  return match ? match[1] : null;
+}
+
+async function resolveTargetUrl(query) {
+  const trimmed = String(query).trim();
+
+  if (/^[a-zA-Z0-9_-]{11}$/.test(trimmed)) {
+    return `https://www.youtube.com/watch?v=${trimmed}`;
+  }
+
+  if (!/(youtube\.com|youtu\.be)/i.test(trimmed)) {
+    const s = await yts(trimmed);
+    if (!s?.videos?.length) {
+      throw new Error("No video found");
+    }
+    return s.videos[0].url;
+  }
+
+  return trimmed;
+}
+
+function normalizeVideoDownloads(data) {
+  if (Array.isArray(data.downloads) && data.downloads.length > 0) {
+    return data.downloads
+      .filter((item) => item && item.url)
+      .map((item) => ({
+        quality: item.quality,
+        url: item.url,
+      }));
+  }
+
+  if (Array.isArray(data.formats) && data.formats.length > 0) {
+    return data.formats
+      .filter((item) => item && item.url && item.type !== "MP3")
+      .map((item) => ({
+        quality: item.quality,
+        url: item.url,
+      }));
+  }
+
+  return [];
+}
+
+async function fetchVideoWithRetry(targetUrl, maxAttempts = 6) {
+  const endpoints = getVideoEndpoints();
+  const startOffset = rrCounter++;
+  let lastError = null;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const endpoint = endpoints[(startOffset + attempt) % endpoints.length];
+
+    try {
+      const response = await api.get(endpoint, {
+        params: { url: targetUrl },
+        validateStatus: (status) => status < 500 || status === 429,
+      });
+
+      if (response.status === 429) {
+        lastError = new Error(`Endpoint busy (429): ${endpoint}`);
+        await delay(900 * (attempt + 1));
+        continue;
+      }
+
+      if (response.status >= 400) {
+        lastError = new Error(`Endpoint HTTP ${response.status}: ${endpoint}`);
+        continue;
+      }
+
+      const data = response.data || {};
+      const downloads = normalizeVideoDownloads(data);
+
+      if (data.success && downloads.length > 0) {
+        return { data, downloads };
+      }
+
+      lastError = new Error(data.error || "No video download links returned");
+    } catch (err) {
+      lastError = err;
+    }
+
+    if (attempt < maxAttempts - 1) {
+      await delay(800 * (attempt + 1));
+    }
+  }
+
+  throw lastError || new Error("YouTube MP4 resolve failed");
 }
 
 module.exports = {
@@ -70,52 +145,37 @@ module.exports = {
   path: "/api/v1/media/yt/video",
   handler: async (req, res) => {
     try {
-      const query = req.query.q;
-      if (!query) return res.status(400).json({ success: false, error: "Parameter 'q' is required" });
-
-      let targetUrl = query;
-      if (!/(youtube\.com|youtu\.be)/i.test(query)) {
-        const s = await yts(query);
-        if (!s?.videos?.length) return res.status(404).json({ success: false, error: "No video found" });
-        targetUrl = s.videos[0].url;
+      const query = req.query.q || req.query.url;
+      if (!query || typeof query !== "string") {
+        return res.status(400).json({
+          success: false,
+          error: "Parameter 'q' is required",
+        });
       }
 
-      const headers = {
-        "Content-Type": "application/json",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/155.0.0.0 Safari/537.36",
-        Origin: "https://ytshortdown.com",
-        Referer: "https://ytshortdown.com/"
-      };
+      const targetUrl = await resolveTargetUrl(query);
+      const videoId = extractVideoId(targetUrl);
 
-      const cdnRes = await axios.get("https://media.savetube.vip/api/random-cdn", { headers, timeout: 15000 });
-      const cdnHost = cdnRes.data?.cdn;
-      if (!cdnHost) throw new Error("Could not acquire SaveTube CDN host");
-
-      const infoRes = await axios.post(`https://${cdnHost}/v2/info`, { url: targetUrl }, { headers, timeout: 20000 });
-      const decrypted = decryptSaveTube(infoRes.data.data);
-      const videoId = decrypted.id;
-      const downloadKey = decrypted.key;
-
-      // වීඩියෝවට අදාළ සියලුම qualities එකවර resolve කිරීම
-      const qualities = extractVideoQualities(decrypted);
-      const resolvedQualities = await Promise.all(
-        qualities.map(async (q) => ({
-          quality: `${q}p`,
-          url: await fetchSaveTubeQualityUrl(cdnHost, videoId, downloadKey, q, headers)
-        }))
+      const { data, downloads } = await enqueueRequest(() =>
+        fetchVideoWithRetry(targetUrl)
       );
 
       res.json({
         success: true,
-        title: decrypted.title,
-        videoId: decrypted.id,
-        duration: decrypted.durationLabel,
-        thumbnail: decrypted.thumbnail,
-        downloads: resolvedQualities.filter((item) => item.url !== null),
-        expiresIn: 3600
+        title: data.title || "Unknown",
+        videoId: data.videoId || videoId,
+        duration: data.duration || null,
+        thumbnail:
+          data.thumbnail ||
+          (videoId ? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg` : null),
+        downloads,
+        expiresIn: 3600,
       });
     } catch (err) {
-      res.status(500).json({ success: false, error: "YouTube MP4 resolve failed: " + err.message });
+      res.status(500).json({
+        success: false,
+        error: "YouTube MP4 resolve failed: " + err.message,
+      });
     }
-  }
+  },
 };
