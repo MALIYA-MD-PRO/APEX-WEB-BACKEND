@@ -1,13 +1,41 @@
 const axios = require("axios");
 const yts = require("yt-search");
 
-const RAILWAY_AUDIO_API =
-  process.env.YT_AUDIO_API_URL ||
-  "https://yt-dl-my-production.up.railway.app/api/audio";
+const AUDIO_API_ENDPOINTS = [
+  "https://yt-dl-my-production.up.railway.app/api/audio",
+  "https://yt-dl-my2-production.up.railway.app/api/audio",
+  "https://yt-dl-my3-production.up.railway.app/api/audio",
+];
+
+function getAudioEndpoints() {
+  const envMulti = (process.env.YT_AUDIO_API_URLS || "")
+    .split(",")
+    .map((u) => u.trim())
+    .filter(Boolean);
+
+  if (envMulti.length > 0) return envMulti;
+
+  if (process.env.YT_AUDIO_API_URL && process.env.YT_AUDIO_API_URL.trim()) {
+    return [process.env.YT_AUDIO_API_URL.trim()];
+  }
+
+  return AUDIO_API_ENDPOINTS;
+}
 
 const api = axios.create({
-  timeout: 65000,
+  timeout: 70000,
 });
+
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+let queueTail = Promise.resolve();
+let rrCounter = 0;
+
+function enqueueRequest(taskFn) {
+  const run = queueTail.then(() => taskFn(), () => taskFn());
+  queueTail = run.catch(() => {});
+  return run;
+}
 
 async function getVideoUrl(query) {
   const targetUrl = query.trim();
@@ -42,6 +70,52 @@ async function getVideoUrl(query) {
   return targetUrl;
 }
 
+async function fetchAudioWithRetry(targetUrl, maxAttempts = 6) {
+  const endpoints = getAudioEndpoints();
+  const startOffset = rrCounter++;
+  let lastError = null;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const endpoint = endpoints[(startOffset + attempt) % endpoints.length];
+
+    try {
+      const response = await api.get(endpoint, {
+        params: { url: targetUrl },
+        validateStatus: (status) => status < 500 || status === 429,
+      });
+
+      if (response.status === 429) {
+        lastError = new Error(`Endpoint busy (429): ${endpoint}`);
+        await delay(900 * (attempt + 1));
+        continue;
+      }
+
+      if (response.status >= 400) {
+        lastError = new Error(`Endpoint HTTP ${response.status}: ${endpoint}`);
+        continue;
+      }
+
+      const data = response.data || {};
+      const audioItem = data.audio || data.formats?.[0] || null;
+      const downloadUrl = audioItem?.url || data.audioUrl || null;
+
+      if (data.success && downloadUrl) {
+        return { data, audioItem, downloadUrl };
+      }
+
+      lastError = new Error(data.error || "Audio download URL generation failed");
+    } catch (err) {
+      lastError = err;
+    }
+
+    if (attempt < maxAttempts - 1) {
+      await delay(800 * (attempt + 1));
+    }
+  }
+
+  throw lastError || new Error("Audio download URL generation failed");
+}
+
 module.exports = {
   name: "YouTube Audio DL",
   category: "media",
@@ -61,27 +135,19 @@ module.exports = {
 
       const targetUrl = await getVideoUrl(query);
 
-      const response = await api.get(RAILWAY_AUDIO_API, {
-        params: { url: targetUrl },
+      const { data, audioItem, downloadUrl } = await enqueueRequest(() =>
+        fetchAudioWithRetry(targetUrl)
+      );
+
+      return res.json({
+        success: true,
+        title: data.title || "Unknown",
+        youtubeUrl: targetUrl,
+        duration: data.duration || null,
+        audioUrl: downloadUrl,
+        quality: audioItem?.quality || "128kbps",
+        elapsedSeconds: data.elapsedSeconds ?? null,
       });
-
-      const data = response.data || {};
-      const audioItem = data.audio || data.formats?.[0] || null;
-      const downloadUrl = audioItem?.url || data.audioUrl || null;
-
-      if (data.success && downloadUrl) {
-        return res.json({
-          success: true,
-          title: data.title || "Unknown",
-          youtubeUrl: targetUrl,
-          duration: data.duration || null,
-          audioUrl: downloadUrl,
-          quality: audioItem?.quality || "128kbps",
-          elapsedSeconds: data.elapsedSeconds ?? null,
-        });
-      }
-
-      throw new Error(data.error || "Audio download URL generation failed");
     } catch (err) {
       console.error(
         "YouTube Audio DL Error:",
