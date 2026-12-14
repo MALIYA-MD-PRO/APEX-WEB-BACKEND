@@ -1,6 +1,6 @@
 const axios = require("axios");
 
-const NEW_CINE_API = (process.env.CINESUBZ_API || "https://puka-cine-production.up.railway.app").replace(/\/+$/, "");
+const NEW_CINE_API = (process.env.CINESUBZ_API || "https://pke-cina-laga-production.up.railway.app").replace(/\/+$/, "");
 
 module.exports = {
   name: "CineSubz Search",
