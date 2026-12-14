@@ -1,6 +1,6 @@
 const axios = require("axios");
 
-const NEW_CINE_API = (process.env.CINESUBZ_API || "https://puka-cine-production.up.railway.app").replace(/\/+$/, "");
+const NEW_CINE_API = (process.env.CINESUBZ_API || "https://pke-cina-laga-production.up.railway.app").replace(/\/+$/, "");
 const FALLBACK_IMG = "https://github.com/MALIYA-MD-PRO/images/blob/main/Gemini_Generated_Image_ljlmxoljlmxoljlm%20(1).jpg?raw=true";
 
 module.exports = {
